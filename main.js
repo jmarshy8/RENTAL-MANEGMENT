@@ -17,15 +17,19 @@ autoUpdater.logger = log;
 autoUpdater.logger.transports.file.level = 'info';
 log.info('App starting...');
 
+// --- Global Variables ---
+let mainWindow;
+let welcomeWindow;
+let currentProfile;
+
 // --- Dynamic Path Configuration ---
 const defaultConfigPath = app.getPath('userData');
 const appConfigFile = path.join(defaultConfigPath, 'config.json');
 
-function getDataPath() {
+function getRootDataPath() {
     if (fs.existsSync(appConfigFile)) {
         try {
             const config = JSON.parse(fs.readFileSync(appConfigFile, 'utf-8'));
-            // Ensure the configured directory exists before using it
             if (config.dataDirectory && fs.existsSync(config.dataDirectory)) {
                 return config.dataDirectory;
             }
@@ -33,28 +37,39 @@ function getDataPath() {
             log.error('Could not read or parse app config file, falling back to default.', e);
         }
     }
-    return defaultConfigPath; // Default path if no valid custom path is set
+    return defaultConfigPath;
 }
 
-// This is now dynamic and will be either the default path or the user's chosen cloud folder.
-const userDataPath = getDataPath(); 
+// --- Paths Configuration (Now dynamic, initialized after profile selection) ---
+let userDataPath;
+let dataFilePath;
+let settingsFilePath;
+let documentsPath;
+let backupsPath;
+
+function initializeProfilePaths(profile) {
+    currentProfile = profile;
+    const rootDataPath = getRootDataPath();
+    userDataPath = path.join(rootDataPath, profile); // Profile-specific subdirectory
+
+    if (!fs.existsSync(userDataPath)) {
+        fs.mkdirSync(userDataPath, { recursive: true });
+    }
+
+    dataFilePath = path.join(userDataPath, 'data.json');
+    settingsFilePath = path.join(userDataPath, 'settings.json');
+    documentsPath = path.join(userDataPath, 'documents');
+    backupsPath = path.join(userDataPath, 'backups');
+
+    if (!fs.existsSync(documentsPath)) fs.mkdirSync(documentsPath, { recursive: true });
+    if (!fs.existsSync(backupsPath)) fs.mkdirSync(backupsPath, { recursive: true });
+    log.info(`Paths initialized for profile '${profile}' in: ${userDataPath}`);
+}
 // --- End of New Section ---
 
 
-// --- Paths Configuration (Now uses the dynamic userDataPath) ---
-const dataFilePath = path.join(userDataPath, 'data.json');
-const settingsFilePath = path.join(userDataPath, 'settings.json');
-const documentsPath = path.join(userDataPath, 'documents');
-const backupsPath = path.join(userDataPath, 'backups');
-
-// Ensure directories exist
-if (!fs.existsSync(documentsPath)) fs.mkdirSync(documentsPath, { recursive: true });
-if (!fs.existsSync(backupsPath)) fs.mkdirSync(backupsPath, { recursive: true });
-
-let mainWindow;
-
 // --- Helper Functions ---
-const formatDate = (dateStr) => !dateStr ? '—' : new Date(dateStr).toLocaleDateString('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric' });
+const formatDate = (dateStr) => !dateStr ? '—' : new Date(dateStr).toLocaleDateDateString('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
 // --- Automatic Backup Function ---
 function handleAutomaticBackup() {
@@ -80,7 +95,25 @@ function handleAutomaticBackup() {
     }
 }
 
-function createWindow() {
+function createWelcomeWindow() {
+  welcomeWindow = new BrowserWindow({
+    width: 600,
+    height: 400,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+    frame: false,
+    resizable: false,
+    center: true,
+  });
+  welcomeWindow.loadFile('welcome.html');
+}
+
+function createMainWindow() {
+  handleAutomaticBackup();
+
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -147,20 +180,29 @@ const menuTemplate = [
 ];
 
 app.whenReady().then(() => {
-  handleAutomaticBackup();
   const menu = Menu.buildFromTemplate(menuTemplate);
   Menu.setApplicationMenu(menu);
-  createWindow();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  createWelcomeWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWelcomeWindow(); });
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
 // --- IPC Handlers ---
 
+// --- Profile Selection ---
+ipcMain.on('profile-selected', (event, profile) => {
+    initializeProfilePaths(profile);
+    if (welcomeWindow) {
+        welcomeWindow.close();
+        welcomeWindow = null;
+    }
+    createMainWindow();
+});
+
 // --- Data Path Management ---
 ipcMain.handle('get-data-path', () => {
-    return userDataPath; // Return the currently used path
+    return getRootDataPath();
 });
 
 ipcMain.handle('change-data-path', async () => {
@@ -174,31 +216,28 @@ ipcMain.handle('change-data-path', async () => {
     }
 
     const newPath = filePaths[0];
-    const oldPath = getDataPath();
+    const oldPath = getRootDataPath();
 
     if (newPath === oldPath) {
         return { success: true, message: 'The new path is the same as the current one. No changes made.' };
     }
 
     try {
-        // 1. Copy all essential files and folders to the new location
-        if (fs.existsSync(path.join(oldPath, 'data.json'))) {
-            fs.copyFileSync(path.join(oldPath, 'data.json'), path.join(newPath, 'data.json'));
-        }
-        if (fs.existsSync(path.join(oldPath, 'settings.json'))) {
-            fs.copyFileSync(path.join(oldPath, 'settings.json'), path.join(newPath, 'settings.json'));
-        }
-        if (fs.existsSync(path.join(oldPath, 'documents'))) {
-            fs.cpSync(path.join(oldPath, 'documents'), path.join(newPath, 'documents'), { recursive: true });
-        }
-         if (fs.existsSync(path.join(oldPath, 'backups'))) {
-            fs.cpSync(path.join(oldPath, 'backups'), path.join(newPath, 'backups'), { recursive: true });
+        // Copy all profile folders and other data from the old location to the new one.
+        const items = fs.readdirSync(oldPath);
+        for (const item of items) {
+            // Don't copy the config file itself, as it's not part of the profile data
+            if (item !== 'config.json') {
+                const oldItemPath = path.join(oldPath, item);
+                const newItemPath = path.join(newPath, item);
+                fs.cpSync(oldItemPath, newItemPath, { recursive: true });
+            }
         }
 
-        // 2. Update the app config file (in the default location) to point to the new directory
+        // Update the app config file to point to the new directory
         fs.writeFileSync(appConfigFile, JSON.stringify({ dataDirectory: newPath }, null, 2));
 
-        // 3. Inform the user and restart
+        // Inform the user and restart
         dialog.showMessageBox(mainWindow, {
             type: 'info',
             title: 'Path Changed Successfully',
@@ -227,10 +266,9 @@ ipcMain.on('open-external-link', (event, url) => {
 
 // Settings
 ipcMain.handle('load-settings', () => {
-    const defaults = { 
+    const commonDefaults = { 
         notifyLeaseExpiry: true, 
         notifyLeaseDays: 30, 
-        currencySymbol: '₪',
         accentColor: '#0d6efd',
         theme: 'system',
         graphColor: '#22c55e',
@@ -238,6 +276,13 @@ ipcMain.handle('load-settings', () => {
         customFields: [],
         fontSizeMultiplier: 1,
     };
+
+    const profileDefaults = currentProfile === 'קפריסין' 
+        ? { currencySymbol: '€' } 
+        : { currencySymbol: '₪' }; // Israel is the default
+
+    const defaults = { ...commonDefaults, ...profileDefaults };
+
     try {
         if (fs.existsSync(settingsFilePath)) {
             const savedSettings = JSON.parse(fs.readFileSync(settingsFilePath, 'utf8'));

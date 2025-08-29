@@ -3,6 +3,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  // --- Profile Selection ---
+  selectProfile: (profile) => ipcRenderer.send('profile-selected', profile),
+
   // System Theme & External Links
   getSystemTheme: () => ipcRenderer.invoke('get-system-theme'),
   openExternalLink: (url) => ipcRenderer.send('open-external-link', url),
