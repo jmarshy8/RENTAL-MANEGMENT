@@ -10,21 +10,26 @@ const { v4: uuidv4 } = require('uuid');
 const PizZip = require('pizzip');
 const Docxtemplater = require('docxtemplater');
 const os = require('os');
+const iconv = require('iconv-lite');
 
 // --- Auto Updater Configuration ---
 autoUpdater.logger = log;
 autoUpdater.logger.transports.file.level = 'info';
 log.info('App starting...');
 
-// --- [NEW] Dynamic Path Configuration ---
+// --- Global Variables ---
+let mainWindow;
+let welcomeWindow;
+let currentProfile;
+
+// --- Dynamic Path Configuration ---
 const defaultConfigPath = app.getPath('userData');
 const appConfigFile = path.join(defaultConfigPath, 'config.json');
 
-function getDataPath() {
+function getRootDataPath() {
     if (fs.existsSync(appConfigFile)) {
         try {
             const config = JSON.parse(fs.readFileSync(appConfigFile, 'utf-8'));
-            // Ensure the configured directory exists before using it
             if (config.dataDirectory && fs.existsSync(config.dataDirectory)) {
                 return config.dataDirectory;
             }
@@ -32,28 +37,39 @@ function getDataPath() {
             log.error('Could not read or parse app config file, falling back to default.', e);
         }
     }
-    return defaultConfigPath; // Default path if no valid custom path is set
+    return defaultConfigPath;
 }
 
-// This is now dynamic and will be either the default path or the user's chosen cloud folder.
-const userDataPath = getDataPath(); 
+// --- Paths Configuration (Now dynamic, initialized after profile selection) ---
+let userDataPath;
+let dataFilePath;
+let settingsFilePath;
+let documentsPath;
+let backupsPath;
+
+function initializeProfilePaths(profile) {
+    currentProfile = profile;
+    const rootDataPath = getRootDataPath();
+    userDataPath = path.join(rootDataPath, profile); // Profile-specific subdirectory
+
+    if (!fs.existsSync(userDataPath)) {
+        fs.mkdirSync(userDataPath, { recursive: true });
+    }
+
+    dataFilePath = path.join(userDataPath, 'data.json');
+    settingsFilePath = path.join(userDataPath, 'settings.json');
+    documentsPath = path.join(userDataPath, 'documents');
+    backupsPath = path.join(userDataPath, 'backups');
+
+    if (!fs.existsSync(documentsPath)) fs.mkdirSync(documentsPath, { recursive: true });
+    if (!fs.existsSync(backupsPath)) fs.mkdirSync(backupsPath, { recursive: true });
+    log.info(`Paths initialized for profile '${profile}' in: ${userDataPath}`);
+}
 // --- End of New Section ---
 
 
-// --- Paths Configuration (Now uses the dynamic userDataPath) ---
-const dataFilePath = path.join(userDataPath, 'data.json');
-const settingsFilePath = path.join(userDataPath, 'settings.json');
-const documentsPath = path.join(userDataPath, 'documents');
-const backupsPath = path.join(userDataPath, 'backups');
-
-// Ensure directories exist
-if (!fs.existsSync(documentsPath)) fs.mkdirSync(documentsPath, { recursive: true });
-if (!fs.existsSync(backupsPath)) fs.mkdirSync(backupsPath, { recursive: true });
-
-let mainWindow;
-
 // --- Helper Functions ---
-const formatDate = (dateStr) => !dateStr ? '—' : new Date(dateStr).toLocaleDateString('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric' });
+const formatDate = (dateStr) => !dateStr ? '—' : new Date(dateStr).toLocaleDateDateString('he-IL', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
 // --- Automatic Backup Function ---
 function handleAutomaticBackup() {
@@ -79,7 +95,25 @@ function handleAutomaticBackup() {
     }
 }
 
-function createWindow() {
+function createWelcomeWindow() {
+  welcomeWindow = new BrowserWindow({
+    width: 600,
+    height: 400,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+    frame: false,
+    resizable: false,
+    center: true,
+  });
+  welcomeWindow.loadFile('welcome.html');
+}
+
+function createMainWindow() {
+  handleAutomaticBackup();
+
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -146,20 +180,29 @@ const menuTemplate = [
 ];
 
 app.whenReady().then(() => {
-  handleAutomaticBackup();
   const menu = Menu.buildFromTemplate(menuTemplate);
   Menu.setApplicationMenu(menu);
-  createWindow();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  createWelcomeWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWelcomeWindow(); });
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
 // --- IPC Handlers ---
 
-// --- [NEW] IPC Handlers for Data Path Management ---
+// --- Profile Selection ---
+ipcMain.on('profile-selected', (event, profile) => {
+    initializeProfilePaths(profile);
+    if (welcomeWindow) {
+        welcomeWindow.close();
+        welcomeWindow = null;
+    }
+    createMainWindow();
+});
+
+// --- Data Path Management ---
 ipcMain.handle('get-data-path', () => {
-    return userDataPath; // Return the currently used path
+    return getRootDataPath();
 });
 
 ipcMain.handle('change-data-path', async () => {
@@ -173,32 +216,28 @@ ipcMain.handle('change-data-path', async () => {
     }
 
     const newPath = filePaths[0];
-    const oldPath = getDataPath();
+    const oldPath = getRootDataPath();
 
     if (newPath === oldPath) {
         return { success: true, message: 'The new path is the same as the current one. No changes made.' };
     }
 
     try {
-        // 1. Copy all essential files and folders to the new location
-        if (fs.existsSync(path.join(oldPath, 'data.json'))) {
-            fs.copyFileSync(path.join(oldPath, 'data.json'), path.join(newPath, 'data.json'));
-        }
-        if (fs.existsSync(path.join(oldPath, 'settings.json'))) {
-            fs.copyFileSync(path.join(oldPath, 'settings.json'), path.join(newPath, 'settings.json'));
-        }
-        // Use fs.cpSync for modern, recursive directory copying
-        if (fs.existsSync(path.join(oldPath, 'documents'))) {
-            fs.cpSync(path.join(oldPath, 'documents'), path.join(newPath, 'documents'), { recursive: true });
-        }
-         if (fs.existsSync(path.join(oldPath, 'backups'))) {
-            fs.cpSync(path.join(oldPath, 'backups'), path.join(newPath, 'backups'), { recursive: true });
+        // Copy all profile folders and other data from the old location to the new one.
+        const items = fs.readdirSync(oldPath);
+        for (const item of items) {
+            // Don't copy the config file itself, as it's not part of the profile data
+            if (item !== 'config.json') {
+                const oldItemPath = path.join(oldPath, item);
+                const newItemPath = path.join(newPath, item);
+                fs.cpSync(oldItemPath, newItemPath, { recursive: true });
+            }
         }
 
-        // 2. Update the app config file (in the default location) to point to the new directory
+        // Update the app config file to point to the new directory
         fs.writeFileSync(appConfigFile, JSON.stringify({ dataDirectory: newPath }, null, 2));
 
-        // 3. Inform the user and restart
+        // Inform the user and restart
         dialog.showMessageBox(mainWindow, {
             type: 'info',
             title: 'Path Changed Successfully',
@@ -215,7 +254,7 @@ ipcMain.handle('change-data-path', async () => {
         return { success: false, error: e.message };
     }
 });
-// --- End of New Section ---
+// --- End of Data Path Management ---
 
 ipcMain.handle('get-system-theme', () => {
     return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
@@ -227,16 +266,23 @@ ipcMain.on('open-external-link', (event, url) => {
 
 // Settings
 ipcMain.handle('load-settings', () => {
-    const defaults = { 
+    const commonDefaults = { 
         notifyLeaseExpiry: true, 
         notifyLeaseDays: 30, 
-        currencySymbol: '₪',
         accentColor: '#0d6efd',
         theme: 'system',
         graphColor: '#22c55e',
         animationsEnabled: true,
-        customFields: []
+        customFields: [],
+        fontSizeMultiplier: 1,
     };
+
+    const profileDefaults = currentProfile === 'קפריסין' 
+        ? { currencySymbol: '€' } 
+        : { currencySymbol: '₪' }; // Israel is the default
+
+    const defaults = { ...commonDefaults, ...profileDefaults };
+
     try {
         if (fs.existsSync(settingsFilePath)) {
             const savedSettings = JSON.parse(fs.readFileSync(settingsFilePath, 'utf8'));
@@ -261,6 +307,7 @@ ipcMain.handle('save-data', (event, data) => {
     try { fs.writeFileSync(dataFilePath, JSON.stringify(data, null, 2)); return { success: true }; } catch (e) { return { success: false, error: e.message }; }
 });
 
+// Backup & Restore
 ipcMain.handle('backup-data', async (event, data) => {
     const { canceled, filePath } = await dialog.showSaveDialog({
         title: 'Save Data Backup',
@@ -369,24 +416,69 @@ ipcMain.on('open-document', (event, fileId) => {
     }
 });
 
-// CSV Import
+// CSV Import/Export
 ipcMain.handle('import-csv', async (event, type) => {
     const { canceled, filePaths } = await dialog.showOpenDialog({ filters: [{ name: 'CSV', extensions: ['csv'] }] });
     if (canceled || filePaths.length === 0) return { success: false };
     try {
         let buffer = fs.readFileSync(filePaths[0]);
+        let csvString;
         // Strip BOM if present
         if (buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF) {
-            buffer = buffer.slice(3);
+            csvString = buffer.toString('utf8');
+        } else {
+            csvString = buffer.toString('utf8');
+            if (csvString.includes(' ')) {
+                log.info('UTF-8 decoding resulted in replacement characters. Trying windows-1255.');
+                csvString = iconv.decode(buffer, 'windows-1255');
+            }
         }
-        const csvString = buffer.toString('utf8');
         const parsed = Papa.parse(csvString, { header: true, skipEmptyLines: true });
         return { success: true, data: parsed.data };
     } catch (error) { return { success: false, error: error.message }; }
 });
 
+ipcMain.handle('download-csv-template', async (event, type) => {
+    const headers = type === 'tenants'
+        ? 'name,id_number,phone,address,monthly_rent,deposit,rent_due_day,contract_start_date,contract_end_date,payment_method,comments'
+        : 'address,property_type,electricity_meter,water_meter,comments';
 
-// Notifications
+    const { canceled, filePath } = await dialog.showSaveDialog({
+        title: `Download ${type} CSV Template`,
+        defaultPath: `${type}-template.csv`,
+        filters: [{ name: 'CSV Files', extensions: ['csv'] }]
+    });
+
+    if (canceled || !filePath) {
+        return { success: false, error: 'Download canceled by user.' };
+    }
+
+    try {
+        // Prepend BOM for better Excel compatibility with UTF-8
+        const bom = '\uFEFF';
+        fs.writeFileSync(filePath, bom + headers, 'utf8');
+        return { success: true, path: filePath };
+    } catch (e) {
+        log.error('Failed to download CSV template:', e);
+        return { success: false, error: e.message };
+    }
+});
+
+// Notifications & Reminders
+ipcMain.on('schedule-reminder', (event, { eventId, reminderDate, title, body }) => {
+    const now = new Date().getTime();
+    const reminderTime = new Date(reminderDate).getTime();
+    const delay = reminderTime - now;
+
+    if (delay > 0 && delay < 2147483647) { // setTimeout has a max delay
+        setTimeout(() => {
+            const notification = new Notification({ title, body });
+            notification.show();
+            mainWindow.webContents.send('reminder-fired', eventId);
+        }, delay);
+    }
+});
+
 ipcMain.on('check-for-notifications', (event, { tenants, settings }) => {
     if (!settings || !settings.notifyLeaseExpiry || !tenants) return;
     const today = new Date();
@@ -409,6 +501,29 @@ ipcMain.on('show-context-menu', (event, menuItems) => {
     const template = menuItems.map(item => ({ label: item.label, click: () => event.sender.send('context-menu-command', item.action) }));
     const menu = Menu.buildFromTemplate(template);
     menu.popup({ window: BrowserWindow.fromWebContents(event.sender) });
+});
+
+// PDF Saving
+ipcMain.handle('save-pdf', async (event, { defaultPath, data }) => {
+    const { canceled, filePath } = await dialog.showSaveDialog({
+        title: 'Save PDF',
+        defaultPath: defaultPath,
+        filters: [{ name: 'PDF Documents', extensions: ['pdf'] }]
+    });
+
+    if (canceled || !filePath) {
+        return { success: false, error: 'Save canceled by user.' };
+    }
+
+    try {
+        const buffer = Buffer.from(data, 'base64');
+        fs.writeFileSync(filePath, buffer);
+        shell.openPath(filePath); // Open the file after saving
+        return { success: true, path: filePath };
+    } catch (e) {
+        log.error('Failed to save PDF:', e);
+        return { success: false, error: e.message };
+    }
 });
 
 // --- Contract Generation ---

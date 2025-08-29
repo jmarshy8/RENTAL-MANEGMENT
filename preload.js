@@ -3,6 +3,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  // --- Profile Selection ---
+  selectProfile: (profile) => ipcRenderer.send('profile-selected', profile),
+
   // System Theme & External Links
   getSystemTheme: () => ipcRenderer.invoke('get-system-theme'),
   openExternalLink: (url) => ipcRenderer.send('open-external-link', url),
@@ -22,12 +25,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
   uploadFile: () => ipcRenderer.invoke('upload-file'),
   openDocument: (fileId) => ipcRenderer.send('open-document', fileId),
   
-  // --- CSV Import ---
+  // --- CSV Import/Export ---
   importCSV: (type) => ipcRenderer.invoke('import-csv', type),
+  downloadCsvTemplate: (type) => ipcRenderer.invoke('download-csv-template', type),
   
-  // --- Proactive Notifications ---
+  // --- Proactive Notifications & Reminders ---
   checkForNotifications: (data) => ipcRenderer.send('check-for-notifications', data),
+  scheduleReminder: (details) => ipcRenderer.send('schedule-reminder', details),
+  onReminderFired: (callback) => {
+    const handler = (event, ...args) => callback(...args);
+    ipcRenderer.on('reminder-fired', handler);
+    return () => ipcRenderer.removeListener('reminder-fired', handler);
+  },
   
+  // --- PDF Saving ---
+  savePdf: (options) => ipcRenderer.invoke('save-pdf', options),
+
   // --- Native Menu & Context Menu Communication ---
   onTriggerSave: (callback) => {
     const handler = () => callback();
@@ -46,7 +59,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('context-menu-command', handler);
   },
 
-  // --- [NEW] Data Path Management ---
+  // --- Data Path Management ---
   getDataPath: () => ipcRenderer.invoke('get-data-path'),
   changeDataPath: () => ipcRenderer.invoke('change-data-path'),
 
